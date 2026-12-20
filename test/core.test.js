@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  applyTaskState, clockSnapshot, effectiveLimit, formatDuration, formatLocal, inferBudgetMs,
-  initTaskState, isTaskState, MAX_BUDGET_MS, PROJECTION_KEY, renderClockContext,
+  analyzeBudget, applyTaskState, clockSnapshot, effectiveLimit, formatDuration, formatLocal, inferBudgetMs,
+  initTaskState, isTaskState, MAX_BUDGET_MS, MAX_DATE_MS, MIN_BUDGET_MS, PROJECTION_KEY, renderClockContext,
   STATE_VERSION, stateSchema,
 } from '../lib/core.js'
 import { messageText } from '../lib/core.js'
@@ -23,8 +23,11 @@ test('persisted state accepts only the versioned, finite clock schema', () => {
   assert.equal(STATE_VERSION, 2)
   for (const invalid of [null, {}, { version: 1, task: null }, { version: 2, task: { seq: -1, startedAt, budgetMs: null, active: true } },
     { version: 2, task: { seq: 5, startedAt: Infinity, budgetMs: null, active: true } },
+    { version: 2, task: { seq: 5, startedAt: 8_640_000_000_000_001, budgetMs: null, active: true } },
     { version: 2, task: { seq: 5, startedAt, budgetMs: -1, active: true } }, { version: 2, task: { seq: 5, startedAt, budgetMs: '600000', active: true } },
-    { version: 2, task: { seq: 5, startedAt, budgetMs: null } }]) {
+    { version: 2, task: { seq: 5, startedAt, budgetMs: null } },
+    { version: 2, task: { seq: 5, startedAt, budgetMs: null, active: true, budgetRev: -1 } },
+    { version: 2, task: { seq: 5, startedAt, budgetMs: null, active: true, ignoredBudget: { budgetMs: 1000, at: startedAt, reason: 'wrong' } } }]) {
     assert.equal(isTaskState(invalid), false)
     assert.equal(stateSchema.safeParse(invalid).success, false)
     assert.throws(() => stateSchema.parse(invalid))
@@ -42,7 +45,7 @@ test('turn end closes a task; steering keeps its start, while the next turn star
   const first = applyTaskState(initTaskState(), human('请在 1 分钟内完成', startedAt, 5))
   assert.strictEqual(applyTaskState(first, human('继续处理，没有新的时限。', startedAt + 30_000, 8)), first, 'steering does not restart the clock or clear its budget')
   const revised = applyTaskState(first, human('改成 2 分钟内完成。', startedAt + 40_000, 9))
-  assert.deepEqual(revised.task, { seq: 5, startedAt, budgetMs: 2 * MIN, budgetAt: startedAt + 40_000, active: true })
+  assert.deepEqual(revised.task, { seq: 5, startedAt, budgetMs: 2 * MIN, budgetAt: startedAt + 40_000, budgetRev: 1, active: true })
   const ended = applyTaskState(first, { type: 'turn/end', seq: 10, time: startedAt + 50_000, data: { turn: 1, reason: { kind: 'completed' } } })
   assert.equal(ended.task.active, false)
   assert.equal(ended.task.startedAt, startedAt)
@@ -129,7 +132,7 @@ test('imperative deadline phrases and the tightest explicit budget are recognize
     ['任务开始。10分钟内给出答案。', 10 * MIN], ['你有30分钟，10分钟以内完成', 10 * MIN],
     ['思考不能超过 12 分钟；另外有别的任务要1小时。你的任务是2小时内交付', 12 * MIN],
     ['不用半小时，20分钟以内完成', 20 * MIN], ['请在一刻钟内完成', null],
-    ['最多花一秒', 1000], ['10ms 内完成', null], ['你有一个小时，另外有件事要30分钟', 3_600_000],
+    ['最多花一秒', null], ['最多花十秒', 10_000], ['10ms 内完成', null], ['你有一个小时，另外有件事要30分钟', 3_600_000],
     ['再给你3分钟。', 3 * MIN], ['我再给你三分钟时间', 3 * MIN], ['时间限制改成2分钟', 2 * MIN],
   ]
   for (const [message, expected] of cases) assert.equal(inferBudgetMs(message), expected, message)
@@ -150,6 +153,71 @@ test('clock arithmetic accounts for model time, tool time, and wait using one wa
   assert.equal(clockSnapshot(noBudget, null, startedAt + 5 * MIN).elapsedMs, 5 * MIN)
 })
 
+test('out-of-range requests are ignored, never stored as a budget, and explained with a stable marker', () => {
+  assert.equal(MIN_BUDGET_MS, 10_000)
+  assert.equal(MAX_BUDGET_MS, 12 * 60 * 60 * 1000)
+  assert.equal(inferBudgetMs('限时999999999天'), null)
+  assert.equal(inferBudgetMs('24小时内完成'), null)
+  assert.equal(inferBudgetMs('1秒内完成'), null)
+  for (const [text, reason] of [['24小时内完成', 'too-long'], ['1秒内完成', 'too-short'], ['限时999999999天', 'too-long']]) {
+    const first = applyTaskState(initTaskState(), human(text))
+    assert.equal(first.task.budgetMs, null, text)
+    assert.equal(first.task.ignoredBudget.reason, reason, text)
+    assert.equal(isTaskState(first), true, text)
+    const snap = clockSnapshot(first, null, startedAt + 2 * 60_000)
+    assert.equal(snap.limit, null, text)
+    assert.equal(snap.ignoredBudget.reason, reason, text)
+    const context = renderClockContext(snap, 'Asia/Shanghai')
+    assert.match(context, /Ignored the requested time limit of /, text)
+    assert.match(context, /Tell the user plainly that this time limit was ignored and why; do not enforce it/, text)
+    // Same accepted state still renders the same context as the marker moves (stable, no per-second churn).
+    assert.equal(renderClockContext(clockSnapshot(first, null, startedAt + 3 * 60_000), 'Asia/Shanghai'), context, text)
+  }
+  // Endpoints are accepted.
+  assert.equal(inferBudgetMs('10秒内完成'), MIN_BUDGET_MS)
+  assert.equal(inferBudgetMs('限时12小时'), MAX_BUDGET_MS)
+  // A valid budget in the same message wins over an extreme alternative.
+  assert.equal(inferBudgetMs('24小时内完成，最好30分钟内完成'), 30 * MIN)
+  // A later follow-up with no numeric budget clears the old ignored marker.
+  const rejected = applyTaskState(initTaskState(), human('24小时内完成'))
+  assert.strictEqual(applyTaskState(rejected, human('继续，谢谢', startedAt + 5000, 7)), rejected)
+  const accepted = applyTaskState(rejected, human('时间限制改成30分钟', startedAt + 6000, 8))
+  assert.equal(accepted.task.budgetMs, 30 * MIN)
+  assert.equal(accepted.task.ignoredBudget, undefined)
+  assert.equal(accepted.task.budgetRev, 1)
+})
+
+test('an ignored follow-up leaves an earlier accepted target untouched', () => {
+  const base = applyTaskState(initTaskState(), human('请在10分钟内完成'))
+  for (const phrase of ['再给你1秒', '限时24小时', '再给你999999999天']) {
+    const next = applyTaskState(base, human(phrase, startedAt + 60_000, 9))
+    assert.equal(next.task.budgetMs, 10 * MIN, phrase)
+    assert.equal(next.task.budgetAt, undefined, phrase)
+    assert.equal(next.task.budgetRev, undefined, phrase)
+    assert.deepEqual(next.task.ignoredBudget, { ...analyzeBudget(phrase).ignored, at: startedAt + 60_000 })
+    assert.equal(clockSnapshot(next, null, startedAt + 2 * MIN).limit.budgetMs, 10 * MIN)
+    const context = renderClockContext(clockSnapshot(next, null, startedAt + 2 * MIN), 'UTC')
+    assert.match(context, /an earlier target, if any, is unchanged/)
+  }
+  // The parser itself reports the rejected amount and category without persisting it.
+  assert.deepEqual(analyzeBudget('再给你1秒'), { budgetMs: null, ignored: { budgetMs: 1000, reason: 'too-short' } })
+  assert.deepEqual(analyzeBudget('限时999999999天'), { budgetMs: null, ignored: { budgetMs: 86_399_999_913_600_000, reason: 'too-long' } })
+})
+
+test('legacy or corrupted oversized budgets never reach Date or throw from rendering', () => {
+  const huge = { version: 2, task: { seq, startedAt, budgetMs: 86_399_999_913_600_000, active: true } }
+  assert.equal(effectiveLimit(huge, null), null)
+  const snap = clockSnapshot(huge, null, startedAt + 5 * MIN)
+  assert.equal(snap.limit, null)
+  assert.equal(snap.elapsedMs, 5 * MIN)
+  assert.doesNotThrow(() => renderClockContext(snap, 'Asia/Shanghai'))
+  assert.match(formatLocal(Number.POSITIVE_INFINITY), /invalid host time/)
+  assert.equal(formatLocal(MAX_DATE_MS, 'UTC'), '275760-09-13 00:00:00 UTC')
+  // Only the supported window is used for messages, and a persisted state just past the window is ignored.
+  const boundary = { version: 2, task: { seq, startedAt, budgetMs: MAX_BUDGET_MS + 1, active: true } }
+  assert.equal(effectiveLimit(boundary, null), null)
+})
+
 test('an explicit tool limit replaces only this task, and clear removes only the limit', () => {
   const state = { version: 2, task: { seq, startedAt, budgetMs: 10 * MIN, active: true } }
   const shorter = { taskSeq: seq, kind: 'limit', seconds: 90 }
@@ -162,40 +230,57 @@ test('an explicit tool limit replaces only this task, and clear removes only the
   assert.equal(effectiveLimit(state, shorter).budgetMs, 90_000)
   assert.equal(effectiveLimit(state, { taskSeq: seq, kind: 'limit', seconds: -1 }).origin, 'message')
   assert.equal(effectiveLimit(state, null).origin, 'message')
-  assert.equal(MAX_BUDGET_MS, 30 * 24 * 60 * 60 * 1000)
+  assert.equal(effectiveLimit(state, { taskSeq: seq, kind: 'limit', seconds: 9 }).origin, 'message')
+  assert.equal(effectiveLimit(state, { taskSeq: seq, kind: 'limit', seconds: MAX_BUDGET_MS / 1000 + 1 }).origin, 'message')
+  assert.equal(effectiveLimit(state, { ...shorter, fromAt: startedAt + 2 * MIN, targetAt: startedAt + 3.5 * MIN }).fromAt, startedAt + 2 * MIN)
+  // An override ties to a budget revision: a human change of allowance retires it.
+  const revised = applyTaskState(state, human('再给你3分钟。', startedAt + 2 * MIN, 9))
+  assert.equal(revised.task.budgetRev, 1)
+  const stale = { taskSeq: seq, kind: 'limit', seconds: 90, budgetRev: 0 }
+  assert.equal(effectiveLimit(revised, stale).origin, 'follow-up')
+  assert.equal(effectiveLimit(revised, stale).budgetMs, 3 * MIN)
+  const rc = effectiveLimit(state, { taskSeq: seq, kind: 'limit', seconds: 90, budgetRev: 0 })
+  assert.equal(rc.origin, 'tool')
+  assert.equal(rc.fromAt, startedAt)
+  assert.equal(rc.targetAt, startedAt + 90_000)
+  // A persisted budget only covers the supported range; a legacy 1000-second budget still works.
+  assert.equal(effectiveLimit(state, null).budgetMs, 10 * MIN)
 })
 
-test('context renders a soft target and explicitly permits work to continue after it is reached', () => {
+test('context is stable within a remaining-time band and grants no automatic stop', () => {
   const initial = renderClockContext(clockSnapshot(initTaskState(), null, startedAt), 'UTC')
-  assert.match(initial, /No direct human task start is recorded yet/)
+  assert.match(initial, /No task is being timed/)
+  assert.equal(renderClockContext(clockSnapshot(initTaskState(), null, startedAt + 7200_000), 'UTC'), initial)
   const unlimited = renderClockContext(clockSnapshot({ version: 2, task: { seq, startedAt, budgetMs: null, active: true } }, null, startedAt + 5000), 'UTC')
-  assert.match(unlimited, /Time target: none specified/)
-  assert.match(unlimited, /Elapsed: 5 s\./)
-  assert.match(unlimited, /Call task_clock with action "status"/)
+  assert.match(unlimited, /Soft time target: none/)
+  assert.match(unlimited, /Task started on the host clock/)
+  assert.match(unlimited, /Call task_clock action "status" for the host-measured elapsed time/)
+  assert.equal(renderClockContext(clockSnapshot({ version: 2, task: { seq, startedAt, budgetMs: null, active: true } }, null, startedAt + 90_000), 'UTC'), unlimited)
   const state = { version: 2, task: { seq, startedAt, budgetMs: 10 * MIN, active: true } }
   const fresh = renderClockContext(clockSnapshot(state, null, startedAt + 3 * MIN + 20_000), 'Asia/Shanghai')
-  assert.match(fresh, /Elapsed: 3 min 20 s\./)
-  assert.match(fresh, /Remaining: 6 min 40 s\./)
-  assert.match(fresh, /Time target \(soft\): 10 min 0 s total \(specified in the task message\)/)
-  assert.match(fresh, /a complete, correct result takes priority over stopping exactly on time/)
+  assert.match(fresh, /roughly 5 to 10 minutes remain/)
+  assert.match(fresh, /Soft time target: 10 min 0 s total \(specified in the task message\)/)
+  assert.doesNotMatch(fresh, /Elapsed: 3 min 20 s|Remaining: 6 min 40 s|Current local time/)
+  assert.match(fresh, /a correct, complete result has priority/)
+  // Cross a band: text changes once, then is stable again.
+  assert.notEqual(renderClockContext(clockSnapshot(state, null, startedAt + 6 * MIN), 'Asia/Shanghai'), fresh)
+  assert.equal(renderClockContext(clockSnapshot(state, null, startedAt + 6 * MIN), 'Asia/Shanghai'), renderClockContext(clockSnapshot(state, null, startedAt + 7 * MIN + 59_000), 'Asia/Shanghai'))
   const last = renderClockContext(clockSnapshot(state, null, startedAt + 10 * MIN - 1), 'UTC')
-  assert.match(last, /Remaining: 1 s\./)
-  assert.doesNotMatch(last, /Time target reached/)
+  assert.match(last, /less than 30 seconds remain/)
+  assert.doesNotMatch(last, /soft target has been reached/)
   const reached = renderClockContext(clockSnapshot(state, null, startedAt + 10 * MIN), 'UTC')
-  assert.match(reached, /Time target reached/)
+  assert.match(reached, /soft target has been reached/)
   assert.match(reached, /NOT a forced stop/)
-  assert.match(reached, /Keep working if you can still make useful progress/)
+  assert.match(reached, /keep working if you can still make useful progress/)
   assert.match(reached, /never claim unfinished work is complete/)
   assert.doesNotMatch(reached, /Remaining:|host is cancelling|rejects new tool calls/)
-  assert.match(fresh, /STANDING USER PREFERENCE: an ordinary time requirement is ALWAYS a soft best-effort target, never a forced stop/)
-  assert.match(fresh, /Finishing the task well and correctly is the priority; exceeding the requested time is acceptable/)
-  assert.match(fresh, /must not abandon, truncate, or fake work just to hit it/)
-  assert.match(fresh, /Only if the user explicitly and emphatically marks a requirement as mandatory or hard/)
-  assert.match(fresh, /The host never auto-cancels, blocks tools, or refuses work on expiry/)
-  assert.doesNotMatch(fresh, /host cancels the running turn on deadline expiry/)
+  assert.match(fresh, /The target is a soft best-effort goal, never a forced stop: a correct, complete result has priority; report overruns honestly/)
+  assert.match(fresh, /The host never auto-cancels or blocks work on expiry/)
+  assert.equal(renderClockContext(clockSnapshot(state, null, startedAt + 25 * MIN), 'UTC'), reached, 'exceeded context is stable too')
   const closed = renderClockContext(clockSnapshot({ version: 2, task: { seq, startedAt, budgetMs: 10 * MIN, active: false } }, null, startedAt + 11 * MIN), 'UTC')
-  assert.match(closed, /closed because its turn ended/)
-  assert.doesNotMatch(closed, /Time target reached/)
+  assert.match(closed, /No task is active/)
+  assert.doesNotMatch(closed, /Target time|remaining/)
+  assert.equal(renderClockContext(clockSnapshot({ version: 2, task: { seq, startedAt, budgetMs: 10 * MIN, active: false } }, null, startedAt + 99 * 60 * 1000), 'UTC'), closed)
   // Follow-up allowance: the remaining time is measured from the follow-up, not the task start.
   const followUpAt = startedAt + 2 * MIN
   const steering = applyTaskState(state, human('再给你3分钟。', followUpAt, 9))
@@ -203,9 +288,15 @@ test('context renders a soft target and explicitly permits work to continue afte
   assert.equal(followUp.remainingMs, 150_000)
   assert.equal(followUp.elapsedMs, 150_000)
   const followUpContext = renderClockContext(followUp, 'UTC')
-  assert.match(followUpContext, /Time target \(soft\): 3 min 0 s total \(follow-up allowance measured from the follow-up message\)/)
-  assert.match(followUpContext, /Remaining: 2 min 30 s\./)
-  assert.match(followUpContext, /Elapsed: 2 min 30 s\./)
+  assert.match(followUpContext, /Soft time target: 3 min 0 s total \(follow-up allowance measured from the follow-up message\)/)
+  assert.match(followUpContext, /Follow-up received at: 2026-12-20 04:\d\d:\d\d UTC/)
+  assert.match(followUpContext, /roughly 2 to 5 minutes remain/)
+  assert.match(followUpContext, /use anchor "now" for a new allowance measured from the current message/)
+  assert.match(followUpContext, /not for an allowance already shown here \(including a follow-up\)/)
+  // Exact values stay available from status at any second.
+  const exact = clockSnapshot(steering, null, followUpAt + 30_000)
+  assert.equal(exact.remainingMs, 150_000)
+  assert.equal(exact.elapsedMs, 150_000)
 })
 
 test('wall-clock formatting is deterministic, locale-independent and includes the UTC offset', () => {
