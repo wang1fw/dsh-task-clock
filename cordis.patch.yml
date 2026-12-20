@@ -1,0 +1,3 @@
+- insert:
+    - id: task-clock
+      name: dsh-task-clock

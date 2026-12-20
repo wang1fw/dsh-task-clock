@@ -1,0 +1,37 @@
+{
+  "name": "dsh-task-clock",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Host-measured task wall clock for DeepSeek Harness: live elapsed and remaining time in runtime context, with a task_clock tool for optional soft best-effort time targets. Never auto-stops the agent.",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "cordis.patch.yml",
+    "locale",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "task-clock",
+    "time-budget",
+    "soft-target"
+  ],
+  "license": "MIT"
+}

@@ -1,0 +1,13 @@
+# Dependencies
+node_modules/
+
+# Local research scratch and extracted DSH sources (contain machine-specific paths)
+.research/
+tools/
+probe.txt
+
+# Logs, temporary files and environment secrets
+*.log
+*.tmp
+.env
+.env.*
