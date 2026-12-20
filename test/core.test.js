@@ -42,7 +42,7 @@ test('turn end closes a task; steering keeps its start, while the next turn star
   const first = applyTaskState(initTaskState(), human('请在 1 分钟内完成', startedAt, 5))
   assert.strictEqual(applyTaskState(first, human('继续处理，没有新的时限。', startedAt + 30_000, 8)), first, 'steering does not restart the clock or clear its budget')
   const revised = applyTaskState(first, human('改成 2 分钟内完成。', startedAt + 40_000, 9))
-  assert.deepEqual(revised.task, { seq: 5, startedAt, budgetMs: 2 * MIN, active: true })
+  assert.deepEqual(revised.task, { seq: 5, startedAt, budgetMs: 2 * MIN, budgetAt: startedAt + 40_000, active: true })
   const ended = applyTaskState(first, { type: 'turn/end', seq: 10, time: startedAt + 50_000, data: { turn: 1, reason: { kind: 'completed' } } })
   assert.equal(ended.task.active, false)
   assert.equal(ended.task.startedAt, startedAt)
@@ -50,6 +50,48 @@ test('turn end closes a task; steering keeps its start, while the next turn star
   assert.deepEqual(second, { version: 2, task: { seq: 23, startedAt: startedAt + 60_000, budgetMs: null, active: true } })
   const foldedAgain = applyTaskState(second, human('你好', startedAt + 60_000, 24))
   assert.strictEqual(foldedAgain, second, 'a same-task follow-up without a budget does not reset time')
+})
+
+test('a mid-task follow-up allowance ("再给你 3 分钟") is measured from when the follow-up arrives', () => {
+  const first = applyTaskState(initTaskState(), human('请在 1 分钟内完成', startedAt, 5))
+  // 50 seconds into the original task the user grants another 3 minutes.
+  const followUpAt = startedAt + 50_000
+  for (const phrase of ['再给你3分钟', '我再给你三分钟时间', '时间限制改成2分钟', '可以再给你 30 秒']) {
+    const next = applyTaskState(first, human(phrase + '。', followUpAt, 9))
+    assert.notStrictEqual(next, first, phrase)
+    const snap = clockSnapshot(next, null, followUpAt)
+    assert.equal(snap.limit.origin, 'follow-up', phrase)
+    assert.equal(snap.limit.fromAt, followUpAt, phrase)
+    assert.equal(snap.limit.targetAt, followUpAt + inferBudgetMs(phrase), phrase)
+    assert.equal(snap.remainingMs, snap.limit.budgetMs, phrase)
+    // The original task start is kept: total elapsed keeps growing.
+    assert.equal(snap.elapsedMs, 50_000, phrase)
+    assert.equal(snap.exceeded, false, phrase)
+  }
+  const extended = applyTaskState(first, human('再给你3分钟。', followUpAt, 9))
+  const beforeEnd = clockSnapshot(extended, null, followUpAt + 3 * MIN - 1)
+  assert.equal(beforeEnd.exceeded, false)
+  assert.equal(beforeEnd.remainingMs, 1)
+  const atEnd = clockSnapshot(extended, null, followUpAt + 3 * MIN)
+  assert.equal(atEnd.exceeded, true)
+  assert.equal(atEnd.limit.origin, 'follow-up')
+  // A follow-up with the same duration restarts the allowance window at the new message.
+  const secondGrantAt = followUpAt + 30_000
+  const renewed = applyTaskState(extended, human('再给你3分钟。', secondGrantAt, 10))
+  assert.equal(renewed.task.budgetAt, secondGrantAt)
+  assert.equal(clockSnapshot(renewed, null, secondGrantAt).remainingMs, 3 * MIN)
+  // The follow-up must be a direct human message; agent/tool text cannot grant time.
+  assert.strictEqual(applyTaskState(first, { type: 'user/message', seq: 30, time: followUpAt, data: { source: { kind: 'agent-message' }, content: [{ type: 'text', text: '再给你3分钟' }] } }), first)
+})
+
+test('persisted pre-feature state without budgetAt still validates and uses the task start', () => {
+  const legacy = { version: 2, task: { seq, startedAt, budgetMs: 5 * MIN, active: true } }
+  assert.equal(isTaskState(legacy), true)
+  const snap = clockSnapshot(legacy, null, startedAt + 4 * MIN)
+  assert.equal(snap.limit.origin, 'message')
+  assert.equal(snap.limit.targetAt, startedAt + 5 * MIN)
+  assert.equal(snap.remainingMs, MIN)
+  assert.equal(isTaskState({ version: 2, task: { ...legacy.task, budgetAt: 'later' } }), false)
 })
 
 test('Chinese budgets recognize decimals, integers, units and ceiling phrases', () => {
@@ -88,6 +130,7 @@ test('imperative deadline phrases and the tightest explicit budget are recognize
     ['思考不能超过 12 分钟；另外有别的任务要1小时。你的任务是2小时内交付', 12 * MIN],
     ['不用半小时，20分钟以内完成', 20 * MIN], ['请在一刻钟内完成', null],
     ['最多花一秒', 1000], ['10ms 内完成', null], ['你有一个小时，另外有件事要30分钟', 3_600_000],
+    ['再给你3分钟。', 3 * MIN], ['我再给你三分钟时间', 3 * MIN], ['时间限制改成2分钟', 2 * MIN],
   ]
   for (const [message, expected] of cases) assert.equal(inferBudgetMs(message), expected, message)
 })
@@ -153,6 +196,16 @@ test('context renders a soft target and explicitly permits work to continue afte
   const closed = renderClockContext(clockSnapshot({ version: 2, task: { seq, startedAt, budgetMs: 10 * MIN, active: false } }, null, startedAt + 11 * MIN), 'UTC')
   assert.match(closed, /closed because its turn ended/)
   assert.doesNotMatch(closed, /Time target reached/)
+  // Follow-up allowance: the remaining time is measured from the follow-up, not the task start.
+  const followUpAt = startedAt + 2 * MIN
+  const steering = applyTaskState(state, human('再给你3分钟。', followUpAt, 9))
+  const followUp = clockSnapshot(steering, null, followUpAt + 30_000)
+  assert.equal(followUp.remainingMs, 150_000)
+  assert.equal(followUp.elapsedMs, 150_000)
+  const followUpContext = renderClockContext(followUp, 'UTC')
+  assert.match(followUpContext, /Time target \(soft\): 3 min 0 s total \(follow-up allowance measured from the follow-up message\)/)
+  assert.match(followUpContext, /Remaining: 2 min 30 s\./)
+  assert.match(followUpContext, /Elapsed: 2 min 30 s\./)
 })
 
 test('wall-clock formatting is deterministic, locale-independent and includes the UTC offset', () => {

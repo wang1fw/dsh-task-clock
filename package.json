@@ -1,6 +1,6 @@
 {
   "name": "dsh-task-clock",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "description": "Host-measured task wall clock for DeepSeek Harness: live elapsed and remaining time in runtime context, with a task_clock tool for optional soft best-effort time targets. Never auto-stops the agent.",
   "type": "module",

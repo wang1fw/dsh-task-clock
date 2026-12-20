@@ -120,7 +120,11 @@ export async function apply(ctx, config = {}) {
       const lines = [`Host clock: ${formatLocal(snap.now, timeZone)} (${timeZone}).`,
         `Task elapsed (wall clock): ${formatDuration(snap.elapsedMs)}.`]
       if (snap.limit) {
-        lines.push(`Task time target (soft): ${formatDuration(snap.limit.budgetMs)} total (${snap.limit.origin === 'tool' ? 'set via task_clock' : 'inferred from the human task message'}).`)
+        const origin = snap.limit.origin === 'tool' ? 'set via task_clock'
+          : snap.limit.origin === 'follow-up' ? 'follow-up allowance measured from the follow-up message'
+          : 'inferred from the human task message'
+        lines.push(`Task time target (soft): ${formatDuration(snap.limit.budgetMs)} total (${origin}).`)
+        if (snap.limit.origin === 'follow-up') lines.push(`Follow-up received at: ${formatLocal(snap.limit.fromAt, timeZone)}.`)
         lines.push(`Target time: ${formatLocal(snap.limit.targetAt, timeZone)}.`)
         lines.push(snap.exceeded
           ? 'The soft target time has been reached. This is not a stop instruction: keep working if useful progress is still possible, do not abandon unfinished work merely because of the clock, and never claim unfinished work is complete. Report the overrun honestly.'
